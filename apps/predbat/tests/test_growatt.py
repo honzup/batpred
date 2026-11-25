@@ -38,15 +38,30 @@ from growatt_const import (
     GROWATT_BASE_URL,
     GROWATT_ENDPOINTS,
     GROWATT_SET_ENABLE_CONTROL,
+    GROWATT_SET_EXPORT_LIMIT,
+    GROWATT_EXPORT_OPEN_ATTEMPTS,
+    GROWATT_EXPORT_OPEN_RETRY,
     GROWATT_SET_TIME_SLOTS,
-    GROWATT_CONTROL_OFF,
+    GROWATT_SET_TIMED_COMMAND,
+    GROWATT_STOP_COMMAND,
+    GROWATT_EXPORT_COMMAND_MINUTES,
     GROWATT_CONTROL_ON,
     GROWATT_UNUSED_SLOT,
     GROWATT_READ_ATTEMPTS,
     GROWATT_WRITE_ATTEMPTS,
+    GROWATT_WRITE_BACKOFF_MAX,
+    GROWATT_EXPORT_LIMIT_NONE_W,
+    GROWATT_WRITE_CONFIRMED,
+    GROWATT_WRITE_MISMATCH,
+    GROWATT_WRITE_UNKNOWN,
     dispatch_slot_payload,
+    export_command_payload,
+    export_limit_watts,
+    local_window_minutes_left,
     local_window_to_utc_slots,
     parse_dispatch_slots,
+    parse_export_limit,
+    parse_timed_command,
 )
 from tests.discovery_contract import assert_definition_complete, assert_record_agrees, assert_record_binds_nothing_extra, capture_automatic_config, validated_inverters
 from tests.test_infra import run_async as run_async_local
@@ -75,6 +90,9 @@ class MockGrowatt(GrowattAPI):
         self._store = store
         self.prefix = "predbat"
         self.local_tz = pytz.timezone("Europe/London")
+        # A fixed clock at local noon today, outside _schedule()'s 17:00-19:00 export window, so a
+        # test only exports when it moves the clock into the window
+        self.fixed_now = datetime.now(self.local_tz).replace(hour=12, minute=0, second=0, microsecond=0)
         self.log_messages = []
         self.state = {}
         self.published = {}
@@ -102,8 +120,9 @@ class MockGrowatt(GrowattAPI):
     def get_state_wrapper(self, entity_id=None, default=None, attribute=None, refresh=False, required_unit=None, raw=False):
         return self.state.get(entity_id, default)
 
-    def set_arg_auto(self, arg, value):
+    def set_arg_auto(self, arg, value, overwrite=True):
         self.base.args[arg] = value
+        self.overwrite_flags = dict(getattr(self, "overwrite_flags", {}), **{arg: overwrite})
 
     def update_success_timestamp(self):
         return None
@@ -111,6 +130,10 @@ class MockGrowatt(GrowattAPI):
     async def _sleep(self, seconds):
         """Record the pacing and back-off waits instead of sleeping."""
         self.slept = getattr(self, "slept", []) + [seconds]
+
+    def _now_local(self):
+        """Return the test's fixed local time."""
+        return self.fixed_now
 
     @property
     def storage(self):
@@ -133,6 +156,8 @@ def _ready_client(automatic=False, store=None):
     }
     client.device_values[sn] = {"soc": 50.0}
     client.device_energy[sn] = {"load_today": 8.0, "import_today": 2.0, "export_today": 1.0, "pv_today": 10.0}
+    # Read as disabled, so an export does not first raise it; the export limit tests set their own
+    client.export_limit_setting[sn] = (False, 0.0)
     return client, sn
 
 
@@ -227,23 +252,23 @@ def test_growatt_stale_telemetry_withholds_slots():
     payload = {"soc": 50, "utcTime": "2026-01-15 12:00:00"}
     with patch("growatt.time.time", return_value=1_000_000):
         assert client._apply_telemetry(sn, payload)
-        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 2
+        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 1
     # Growatt uploads about every five minutes, so one late upload (6 minutes) is not stale...
     with patch("growatt.time.time", return_value=1_000_000 + 6 * 60):
         assert client._apply_telemetry(sn, dict(payload))
         assert not client.telemetry_stale(sn)
-        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 2
-    # ...but two missed uploads (13 minutes of the same sample) are, and both slots are withheld.
+        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 1
+    # ...but two missed uploads (13 minutes of the same sample) are, and the charge slot is withheld.
     with patch("growatt.time.time", return_value=1_000_000 + 13 * 60):
         assert client._apply_telemetry(sn, dict(payload))
         assert client.telemetry_stale(sn)
         assert client.build_time_slots(sn, client.local_schedule[sn]) == []
         assert any("telemetry has not updated" in message for message in client.log_messages)
-    # A new sample restores both slots.
+    # A new sample restores it.
     with patch("growatt.time.time", return_value=1_000_000 + 14 * 60):
         assert client._apply_telemetry(sn, {"soc": 50, "utcTime": "2026-01-15 12:14:00"})
         assert not client.telemetry_stale(sn)
-        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 2
+        assert len(client.build_time_slots(sn, client.local_schedule[sn])) == 1
 
 
 def test_growatt_device_info_failure_keeps_known_device():
@@ -288,24 +313,41 @@ def test_growatt_telemetry_signs_and_energy_balance():
 
 
 def test_growatt_time_slots_use_power_percentages_and_soc_gates():
+    """The table holds only the charge slot; the export is a command, gated by window time and SoC floor."""
     client, sn = _ready_client()
     client.local_schedule[sn] = _schedule()
     slots = client.build_time_slots(sn, client.local_schedule[sn])
-    assert sorted(slot["percentage"] for slot in slots) == [-20, 50]
+    # The export window is never a slot, even while it is active
+    assert [slot["percentage"] for slot in slots] == [50]
+    client.fixed_now = client.fixed_now.replace(hour=17, minute=30)
+    assert [slot["percentage"] for slot in client.build_time_slots(sn, client.local_schedule[sn])] == [50]
 
     # At the charge target the charge slot is kept at 0% power, so the battery holds
     client.device_values[sn]["soc"] = 80
     slots = client.build_time_slots(sn, client.local_schedule[sn])
-    assert sorted(slot["percentage"] for slot in slots) == [-20, 0]
-    charge = [slot for slot in slots if slot["percentage"] == 0][0]
-    assert (charge["startTime"], charge["endTime"]) in (("01:00", "03:00"), ("00:00", "02:00"))
+    assert [slot["percentage"] for slot in slots] == [0]
+    assert (slots[0]["startTime"], slots[0]["endTime"]) in (("01:00", "03:00"), ("00:00", "02:00"))
     assert any("holding the charge slot at 0% power" in message for message in client.log_messages)
 
-    # At the export floor the export slot is still withheld
+    # Inside the export window: 1000 W of a 5000 W battery is 20%, with 90 minutes left
+    assert client.export_command_target(sn, client.local_schedule[sn]) == (20, 90)
+    # Outside it, or disabled, there is no export
+    client.fixed_now = client.fixed_now.replace(hour=19, minute=0)
+    assert client.export_command_target(sn, client.local_schedule[sn]) is None
+    client.fixed_now = client.fixed_now.replace(hour=18, minute=59, second=30)
+    assert client.export_command_target(sn, client.local_schedule[sn]) == (20, 1)
+
+    # At the export floor the export is withheld
     client.device_values[sn]["soc"] = 15
-    slots = client.build_time_slots(sn, client.local_schedule[sn])
-    assert [slot["percentage"] for slot in slots] == [50]
-    assert any("public API has no writable SoC limit" in message for message in client.log_messages)
+    assert client.export_command_target(sn, client.local_schedule[sn]) is None
+    assert any("withholding export command" in message and "public API has no writable SoC limit" in message for message in client.log_messages)
+    # The inverter's own cut-off is a floor too
+    client.device_values[sn]["soc"] = 50
+    client.device_detail[sn]["dischargeCutOffSOC"] = 60
+    assert client.export_command_target(sn, client.local_schedule[sn]) is None
+    client.device_detail[sn]["dischargeCutOffSOC"] = 10
+    assert client.export_command_target(sn, client.local_schedule[sn]) == (20, 1)
+    assert any("restoring export command" in message for message in client.log_messages)
 
 
 def test_growatt_charge_hold_hysteresis():
@@ -347,7 +389,7 @@ def test_growatt_hold_slot_is_written_once():
     client.device_values[sn]["soc"] = 80
     client.last_write_time[sn] = 0
     assert run_async_local(client.apply_schedule(sn))
-    assert sorted(slot["percentage"] for slot in calls[-1][2]) == [-20, 0]
+    assert [slot["percentage"] for slot in calls[-1][2]] == [0]
     client.device_values[sn]["soc"] = 79.4
     client.last_write_time[sn] = 0
     assert run_async_local(client.apply_schedule(sn))
@@ -419,7 +461,8 @@ def test_growatt_inverter_definition_is_complete():
     assert entry["has_reserve_soc"] is False
     assert entry["support_charge_freeze"] is False
     assert entry["support_discharge_freeze"] is False
-    assert entry["write_and_poll_sleep"] == 5
+    # One dispatch per five seconds per device is documented; 6 leaves a second of margin
+    assert entry["write_and_poll_sleep"] == 6
 
 
 def test_growatt_discovery_matches_definition_and_automatic_config():
@@ -465,6 +508,17 @@ def _recording_dispatch(client, result=True, applies=None, enable=0):
     calls.reads = []
     calls.enable = enable
     calls.table = [dict(GROWATT_UNUSED_SLOT) for _ in range(16)]
+    calls.export_limit = {"exportLimitEnabled": 1, "percentage": 0}
+    # The timed command as a live SPH reads it back when none is running
+    calls.timed = {"duration": 0, "percentage": -100, "acChargingEnabled": 0, "remotePowerControlEnable": 0}
+    calls.refuse_export_limit = False
+    # The percentage a device reads back for a limit it was told to disable (None: as written)
+    calls.disabled_percentage = None
+    calls.refuse_enable_control = False
+    calls.refuse_timed = False
+    # Reads that fail as a busy device's do (READ_DEVICE_PARAM_FAIL): every read, or the export limit's
+    calls.fail_reads = False
+    calls.fail_export_limit_read = False
     applies = result if applies is None else applies
 
     async def dispatch(serial, set_type, value):
@@ -472,6 +526,20 @@ def _recording_dispatch(client, result=True, applies=None, enable=0):
         calls.append((serial, set_type, value))
         if set_type == GROWATT_SET_TIME_SLOTS and value == []:
             return False
+        if set_type == GROWATT_SET_EXPORT_LIMIT:
+            if applies and not calls.refuse_export_limit:
+                calls.export_limit = dict(value)
+                if not value["exportLimitEnabled"] and calls.disabled_percentage is not None:
+                    calls.export_limit["percentage"] = calls.disabled_percentage
+            return result and not calls.refuse_export_limit
+        if set_type == GROWATT_SET_ENABLE_CONTROL and calls.refuse_enable_control:
+            return False
+        if set_type == GROWATT_SET_TIMED_COMMAND:
+            if applies and not calls.refuse_timed:
+                # Read back as a live SPH does: the duration as sent, a discharge as a negative percentage
+                running = value.get("type") == "dischargeCommand"
+                calls.timed = {"duration": value["duration"] if running else 0, "percentage": -value["percentage"] if running else -100, "acChargingEnabled": 0, "remotePowerControlEnable": 1 if running else 0}
+            return result and not calls.refuse_timed
         if applies:
             if set_type == GROWATT_SET_ENABLE_CONTROL:
                 calls.enable = value
@@ -483,8 +551,14 @@ def _recording_dispatch(client, result=True, applies=None, enable=0):
     async def read_dispatch(serial, set_type):
         """Answer a read with what the device holds."""
         calls.reads.append(set_type)
+        if calls.fail_reads or (set_type == GROWATT_SET_EXPORT_LIMIT and calls.fail_export_limit_read):
+            return False, None
         if set_type == GROWATT_SET_ENABLE_CONTROL:
             return True, calls.enable
+        if set_type == GROWATT_SET_EXPORT_LIMIT:
+            return True, dict(calls.export_limit)
+        if set_type == GROWATT_SET_TIMED_COMMAND:
+            return True, dict(calls.timed)
         return True, [dict(slot) for slot in calls.table]
 
     client.dispatch = dispatch
@@ -527,7 +601,12 @@ def test_growatt_write_never_applied_is_retried_then_fails():
     # A 5 s back-off between the attempts, on top of the pacing waits
     assert 5 in client.slept
     assert sn not in client.applied_slots
-    assert any("could not be confirmed after" in message for message in client.log_messages)
+    # The device read back a different table: a mismatch, so enable_control is sent again first next time
+    assert client.last_write_outcome == GROWATT_WRITE_MISMATCH
+    assert sn not in client.control_enabled
+    assert sn not in client.unverified_slots
+    assert client.write_failures[sn] == 1
+    assert any("not confirmed after" in message and "retrying in 1 minute(s)" in message for message in client.log_messages)
 
 
 def test_growatt_reads_retry_while_the_device_is_busy():
@@ -611,11 +690,56 @@ def test_growatt_control_state_survives_restart():
     calls = _recording_dispatch(second)
     assert run_async_local(second.apply_schedule(sn))
     assert calls == []
-    # A changed plan re-sends enable_control once in the new process, then the table
+    # enable_control was confirmed before the restart and is restored, so a changed plan sends only the table
+    assert second.control_enabled == {sn}
     second.local_schedule[sn] = _idle_schedule()
     with patch("growatt.asyncio.sleep", new=AsyncMock()):
         assert run_async_local(second.apply_schedule(sn))
-    assert [call[1] for call in calls] == [GROWATT_SET_ENABLE_CONTROL, GROWATT_SET_TIME_SLOTS]
+    assert [call[1] for call in calls] == [GROWATT_SET_TIME_SLOTS]
+
+
+def test_growatt_all_control_state_survives_restart():
+    """The export limit, an unconfirmed write and its back-off, the charge hold and the retry clocks all survive a restart."""
+    store = FakeStorage()
+    first, sn = _ready_client(store=store)
+    table = [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]
+    first.export_limit_setting[sn] = (True, 100.0)
+    first.export_limit_read_failed.add(sn)
+    first.unverified_slots[sn] = list(table)
+    first.write_failures[sn] = 3
+    first.failed_slots[sn] = list(table)
+    first.write_retry_at[sn] = time.monotonic() + 240
+    first._charge_hold.add(sn)
+    first.mark_refreshed("export_limit:{}".format(sn))
+    first.mark_refreshed("release:{}".format(sn))
+    first.mark_refreshed("live")
+    run_async_local(first.save_state())
+
+    second, _ = _ready_client(store=store)
+    second.export_limit_setting.pop(sn)
+    run_async_local(second.restore_state())
+    assert second.export_limit_setting[sn] == (True, 100.0)
+    assert second.export_limit_read_failed == {sn}
+    assert second.unverified_slots[sn] == table
+    assert second.write_failures[sn] == 3
+    assert second.failed_slots[sn] == table
+    # The back-off resumes with the time it still had, not a fresh or an expired one
+    assert 200 < second.write_retry_at[sn] - time.monotonic() <= 240
+    assert second._write_backing_off(sn, table)
+    assert second._charge_hold == {sn}
+    assert not second.tier_expired("release:{}".format(sn), 10)
+    assert not second.tier_expired("export_limit:{}".format(sn), 10)
+    # Telemetry is read straight away by a new process
+    assert "live" not in second._tier_refreshed
+
+    # A restart with an exporting plan neither re-reads nor writes the export limit it knows is open
+    second.local_schedule[sn] = _schedule()
+    second.unverified_slots.pop(sn)
+    second._clear_write_failure(sn)
+    calls = _recording_dispatch(second)
+    assert run_async_local(second.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert GROWATT_SET_EXPORT_LIMIT not in calls.reads
 
 
 def test_growatt_restore_without_storage_is_a_no_op():
@@ -717,25 +841,35 @@ def test_growatt_readback_waits_for_dispatch_pacing():
 
 
 def test_growatt_release_control():
-    """Releasing sends enable_control 0 once, forgets the table, and keeps retrying a refused release."""
+    """Releasing clears the slot table once - enable_control 0 is never sent - and backs off a refused release."""
     store = FakeStorage()
     client, sn = _ready_client(store=store)
     client.control_claimed.add(sn)
     client.control_enabled.add(sn)
-    client.applied_slots[sn] = [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]
+    held = [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]
+    client.applied_slots[sn] = list(held)
 
-    # The device refuses and still reads enable_control 1, so the release is not confirmed
+    # The device refuses and still holds its slot, so the release is not confirmed
     calls = _recording_dispatch(client, result=False, enable=1)
+    calls.table = [dict(slot) for slot in held] + [dict(GROWATT_UNUSED_SLOT) for _ in range(15)]
     assert not run_async_local(client.release_control(sn))
     assert client.control_claimed == {sn}
+    # A refused release waits GROWATT_RELEASE_RETRY minutes before trying again
+    attempts = len(calls)
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.release_control(sn))
+    assert len(calls) == attempts
 
+    client._tier_refreshed.pop("release:{}".format(sn))
     client.last_write_time[sn] = 0
     calls = _recording_dispatch(client)
     assert run_async_local(client.release_control(sn))
-    assert calls == [(sn, GROWATT_SET_ENABLE_CONTROL, GROWATT_CONTROL_OFF)]
+    assert calls == [(sn, GROWATT_SET_TIME_SLOTS, [dict(GROWATT_UNUSED_SLOT) for _ in range(16)])]
+    assert not any(call[1] == GROWATT_SET_ENABLE_CONTROL for call in calls)
     assert client.control_claimed == set()
     assert client.control_enabled == set()
-    assert sn not in client.applied_slots
+    # The device is now known to hold no slots
+    assert client.applied_slots[sn] == []
     assert store.data[("growatt", "control")]["control_claimed"] == []
     # Nothing left to release
     assert run_async_local(client.release_control(sn))
@@ -757,19 +891,37 @@ def test_growatt_run_releases_control_when_read_only():
 
     client.state["switch.predbat_set_read_only"] = "on"
     assert run_async_local(client.run(60, False))
-    assert calls == [(sn, GROWATT_SET_ENABLE_CONTROL, GROWATT_CONTROL_OFF)]
+    # Released by clearing the slot table
+    assert calls == [(sn, GROWATT_SET_TIME_SLOTS, [dict(GROWATT_UNUSED_SLOT) for _ in range(16)])]
     assert client.control_claimed == set()
     # Still read-only: nothing further is sent
     client.last_write_time[sn] = 0
     assert run_async_local(client.run(60, False))
     assert len(calls) == 1
+    assert client.export_limit_setting[sn] == (True, 0.0)
 
     client.state["switch.predbat_set_read_only"] = "off"
     client.last_write_time[sn] = 0
     with patch("growatt.asyncio.sleep", new=AsyncMock()):
         assert run_async_local(client.run(60, False))
+    # The read-only runs read the device's 0% export limit, untouched; back in control outside the
+    # export window, only the charge table goes out and the limit is still left alone
+    assert client.export_limit_setting[sn] == (True, 0.0)
     assert [call[1] for call in calls[1:]] == [GROWATT_SET_ENABLE_CONTROL, GROWATT_SET_TIME_SLOTS]
     assert client.control_claimed == {sn}
+    # Inside it, the export limit is disabled and the export command sent
+    client.fixed_now = client.fixed_now.replace(hour=17, minute=30)
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.run(60, False))
+    assert [call[1] for call in calls[3:]] == [GROWATT_SET_EXPORT_LIMIT, GROWATT_SET_TIMED_COMMAND]
+    assert client.export_limit_setting[sn] == (False, 100.0)
+    # Read-only again: the running command is stopped before the table is cleared
+    client.state["switch.predbat_set_read_only"] = "on"
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.run(60, False))
+    assert calls[5:] == [(sn, GROWATT_SET_TIMED_COMMAND, GROWATT_STOP_COMMAND), (sn, GROWATT_SET_TIME_SLOTS, [dict(GROWATT_UNUSED_SLOT) for _ in range(16)])]
+    assert client.export_command == {}
+    assert client.control_claimed == set()
 
 
 def test_growatt_monitoring_only_releases_claimed_control():
@@ -782,7 +934,7 @@ def test_growatt_monitoring_only_releases_claimed_control():
     client._tier_refreshed = {"static": now, "live": now, "readback:{}".format(sn): now}
     calls = _recording_dispatch(client)
     assert run_async_local(client.run(60, False))
-    assert calls == [(sn, GROWATT_SET_ENABLE_CONTROL, GROWATT_CONTROL_OFF)]
+    assert calls == [(sn, GROWATT_SET_TIME_SLOTS, [dict(GROWATT_UNUSED_SLOT) for _ in range(16)])]
 
 
 def test_growatt_zero_capacity_leaves_soc_max_unset():
@@ -1174,6 +1326,907 @@ def test_growatt_cli_restore_snapshot():
         assert refused
 
 
+def _unreadable_dispatch(client):
+    """A device that takes every write but answers READ_DEVICE_PARAM_FAIL to every read, as a busy live SPH did."""
+    calls = _recording_dispatch(client)
+
+    async def read_dispatch(serial, set_type):
+        """Fail every read."""
+        calls.reads.append(set_type)
+        return False, None
+
+    client.read_dispatch = read_dispatch
+    return calls
+
+
+def test_growatt_write_backoff_doubles_and_caps():
+    """Each consecutive unconfirmed table doubles the wait before the same table is tried again, up to the cap."""
+    client, sn = _ready_client()
+    table = [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]
+    waits = [client._note_write_failure(sn, table) for _ in range(7)]
+    assert waits == [1, 2, 4, 8, GROWATT_WRITE_BACKOFF_MAX, GROWATT_WRITE_BACKOFF_MAX, GROWATT_WRITE_BACKOFF_MAX]
+    assert client._write_backing_off(sn, table)
+    # A different table never waits
+    assert not client._write_backing_off(sn, [{"startTime": "04:00", "endTime": "05:00", "percentage": 50}])
+    client._clear_write_failure(sn)
+    assert not client._write_backing_off(sn, table)
+    assert client._write_backoff_minutes(sn) == 0
+
+
+def test_growatt_unreadable_write_reads_first_then_confirms():
+    """A write whose read-back failed is not re-sent blind: after the back-off the device is read first, and a table it holds is adopted."""
+    client, sn = _ready_client()
+    client.local_schedule[sn] = _schedule()
+    client.control_enabled.add(sn)
+    client.applied_slots[sn] = []
+    calls = _unreadable_dispatch(client)
+    assert not run_async_local(client.apply_schedule(sn))
+    assert client.last_write_outcome == GROWATT_WRITE_UNKNOWN
+    target = client.build_time_slots(sn, client.local_schedule[sn])
+    assert client.unverified_slots[sn] == target
+    # Unknown is not taken as the device dropping control
+    assert sn in client.control_enabled
+    assert any("read-back failed, it may have applied" in message for message in client.log_messages)
+    writes = len(calls)
+
+    # Within the back-off the same plan sends nothing at all
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert len(calls) == writes
+
+    # Once it expires the device answers reads again and holds the table: confirmed with a read, no write
+    client.write_retry_at[sn] = 0
+    client.last_write_time[sn] = 0
+    reread = _recording_dispatch(client)
+    reread.table = [dict(slot) for slot in target] + [dict(GROWATT_UNUSED_SLOT) for _ in range(16 - len(target))]
+    assert run_async_local(client.apply_schedule(sn))
+    assert reread == []
+    assert reread.reads == [GROWATT_SET_TIME_SLOTS]
+    assert client.applied_slots[sn] == target
+    assert sn not in client.unverified_slots
+    assert sn not in client.write_failures
+    assert any("holds the" in message and "written earlier" in message for message in client.log_messages)
+
+
+def test_growatt_unreadable_write_rewrites_when_the_device_lacks_it():
+    """If the read-first shows the device does not hold the table, it is written again."""
+    client, sn = _ready_client()
+    client.local_schedule[sn] = _schedule()
+    client.control_enabled.add(sn)
+    target = client.build_time_slots(sn, client.local_schedule[sn])
+    client.unverified_slots[sn] = list(target)
+    calls = _recording_dispatch(client)
+    assert run_async_local(client.apply_schedule(sn))
+    # One read (the table is not there), then the write and its confirming read
+    assert calls.reads[0] == GROWATT_SET_TIME_SLOTS
+    assert [call[1] for call in calls] == [GROWATT_SET_TIME_SLOTS]
+    assert client.applied_slots[sn] == target
+    assert client.last_write_outcome == GROWATT_WRITE_CONFIRMED
+
+
+def test_growatt_changed_plan_skips_the_backoff():
+    """A new plan is written straight away even while an older table is backing off."""
+    client, sn = _ready_client()
+    client.local_schedule[sn] = _schedule()
+    client.control_enabled.add(sn)
+    old_table = [{"startTime": "04:00", "endTime": "05:00", "percentage": 10}]
+    for _ in range(3):
+        client._note_write_failure(sn, old_table)
+    calls = _recording_dispatch(client)
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls] == [GROWATT_SET_TIME_SLOTS]
+    assert sn not in client.write_failures
+    # force also bypasses the back-off of the same table
+    client.local_schedule[sn] = _schedule()
+    target = client.build_time_slots(sn, client.local_schedule[sn])
+    client._note_write_failure(sn, target)
+    client.applied_slots.pop(sn)
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn, force=True))
+
+
+def test_growatt_rate_limit_wait_parsing():
+    """The wait comes from the 105 answer's "retry after Nms", plus half a second, capped; a dispatch interval otherwise."""
+    live = "Endpoint rate limited for clientId=c88737*** deviceSn=EGM4E4N08S, retry after 3551ms"
+    assert abs(GrowattAPI.rate_limit_wait(live) - 4.051) < 1e-6
+    assert GrowattAPI.rate_limit_wait("retry after 60000ms") == 10
+    assert GrowattAPI.rate_limit_wait("") == 6
+    assert GrowattAPI.rate_limit_wait(None) == 6
+
+
+class _ScriptedSession(_RecordingSession):
+    """A session answering each post with the next Growatt answer from a script, recording the bodies."""
+
+    def __init__(self, urls, answers, bodies):
+        """Answer from answers, recording each JSON body into bodies."""
+        super().__init__(urls)
+        self.answers = answers
+        self.bodies = bodies
+
+    def post(self, url, headers=None, json=None):
+        """Record the URL and body, then answer with the next scripted result."""
+        self.urls.append(url)
+        self.bodies.append(dict(json or {}))
+        answer = self.answers.pop(0)
+
+        class _Response(_RecordingResponse):
+            """A response carrying the scripted answer."""
+
+            async def json(self):
+                """Return the scripted answer."""
+                return answer
+
+        return _Response()
+
+
+def test_growatt_rate_limited_request_is_retried_once_with_a_new_request_id():
+    """A 105 is retried once after the wait it gives, under a new requestId; a second 105 is returned."""
+    limited = {"code": 105, "message": "Endpoint rate limited for clientId=x deviceSn=SPH123, retry after 1500ms"}
+    client = MockGrowatt()
+    urls, bodies = [], []
+    answers = [limited, {"code": 0, "data": None}]
+    client.http_session = lambda **kwargs: _ScriptedSession(urls, answers, bodies)
+    body = {"deviceSn": "SPH123", "setType": GROWATT_SET_TIME_SLOTS, "value": [], "requestId": GrowattAPI.request_id()}
+    code, _ = run_async_local(client._request("dispatch", body))
+    assert code == 0
+    assert len(bodies) == 2
+    assert bodies[0]["requestId"] != bodies[1]["requestId"]
+    assert client.slept == [2.0]
+    assert any("rate limited, retrying once" in message for message in client.log_messages)
+
+    client = MockGrowatt()
+    urls, bodies = [], []
+    answers = [limited, limited]
+    client.http_session = lambda **kwargs: _ScriptedSession(urls, answers, bodies)
+    code, _ = run_async_local(client._request("dispatch", dict(body)))
+    assert code == 105
+    assert len(bodies) == 2
+
+    # A wait longer than the cap (getDeviceData: one request a minute) is not worth retrying
+    client = MockGrowatt()
+    urls, bodies = [], []
+    answers = [{"code": 105, "message": "Endpoint rate limited for clientId=x deviceSn=SPH123, retry after 42000ms"}]
+    client.http_session = lambda **kwargs: _ScriptedSession(urls, answers, bodies)
+    code, _ = run_async_local(client._request("device_data", {"deviceSn": "SPH123"}))
+    assert code == 105
+    assert len(bodies) == 1
+    assert not any("rate limited, retrying" in message for message in client.log_messages)
+
+
+def test_growatt_control_event_runs_on_the_component_loop():
+    """A write button pressed from another thread's loop applies the schedule on the loop that owns the write lock.
+
+    Predbat presses the button through ha.py's run_async(), on a throwaway loop of its own. Taking the
+    write lock there failed with "is bound to a different event loop" whenever run() held it.
+    """
+    import asyncio
+    import threading
+
+    client, sn = _ready_client()
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    ran_on = []
+    try:
+        client.component_loop = loop
+
+        async def apply_schedule(serial, force=False):
+            """Record which loop the schedule is applied on, holding the lock as the real one does."""
+            async with client._write_lock:
+                ran_on.append(asyncio.get_running_loop())
+            return True
+
+        client.apply_schedule = apply_schedule
+
+        # Hold the lock on the component's loop, as run() would mid-write, so the press has to wait for it
+        async def hold_lock():
+            """Take the write lock on the component's loop for a moment."""
+            async with client._write_lock:
+                await asyncio.sleep(0.2)
+
+        held = asyncio.run_coroutine_threadsafe(hold_lock(), loop)
+        time.sleep(0.05)
+        # Pressed on a throwaway loop in another thread, as ha.py does; bounded, as a press waiting
+        # on another loop's lock is never woken and would otherwise hang the test
+        press = threading.Thread(target=lambda: asyncio.run(client.switch_event("switch.predbat_growatt_sph123_battery_schedule_charge_write", "turn_on")), daemon=True)
+        press.start()
+        press.join(timeout=5)
+        held.result(timeout=5)
+        assert not press.is_alive(), "the press never completed"
+        assert ran_on == [loop]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+    # With no component loop running, the press still applies in place
+    client.component_loop = None
+    ran_on.clear()
+    run_async_local(client.switch_event("switch.predbat_growatt_sph123_battery_schedule_charge_write", "turn_on"))
+    assert len(ran_on) == 1
+
+
+def test_growatt_export_limit_parsing():
+    """The live answer, its JSON-string form, and anything else as unknown; only an enabled 0..100% is a limit."""
+    assert parse_export_limit({"percentage": 0, "exportLimitEnabled": 1}) == (True, 0.0)
+    assert parse_export_limit(json.dumps({"percentage": 20, "exportLimitEnabled": 0})) == (False, 20.0)
+    # The undocumented envelope is walked the way parse_dispatch_slots() walks it
+    assert parse_export_limit({"value": {"percentage": 30, "exportLimitEnabled": 1}}) == (True, 30.0)
+    assert parse_export_limit({"data": json.dumps({"percentage": 40, "exportLimitEnabled": 1})}) == (True, 40.0)
+    assert parse_export_limit({"a": {"b": {"c": {"d": {"e": {"percentage": 0, "exportLimitEnabled": 1}}}}}}) is None
+    for unknown in (None, "", "not json", [], {"percentage": 0}, {"exportLimitEnabled": 1}, {"percentage": "x", "exportLimitEnabled": 1}):
+        assert parse_export_limit(unknown) is None, unknown
+    assert export_limit_watts(True, 0, 3600) == 0
+    assert export_limit_watts(True, 50, 3600) == 1800
+    assert export_limit_watts(False, 50, 3600) is None
+    assert export_limit_watts(True, -20, 3600) is None
+    assert export_limit_watts(True, 50, 0) is None
+
+
+def _export_limit_client(answer, automatic=True):
+    """A ready client whose device answers export_limit reads with answer (None: the read fails)."""
+    client, sn = _ready_client(automatic=automatic)
+    client.export_limit_setting.pop(sn)
+
+    async def read_dispatch(serial, set_type):
+        """Answer the export limit read."""
+        assert set_type == GROWATT_SET_EXPORT_LIMIT
+        return (answer is not None), answer
+
+    client.read_dispatch = read_dispatch
+    return client, sn
+
+
+def test_growatt_zero_export_limit_is_planned_only_once_it_holds():
+    """A live SPH's 0% export limit: no limit to plan within while Predbat will disable it; the inverter's 0 W while read-only or once locked. export_limit is bound to it, an apps.yaml value winning."""
+    sensor_name = "sensor.predbat_growatt_sph123_export_limit"
+    client, sn = _export_limit_client({"percentage": 0, "exportLimitEnabled": 1})
+    assert run_async_local(client.refresh_export_limit(sn))
+    assert client.export_limit_w(sn) == 0
+    assert any("export limit is enabled at 0% (0 W)" in message and "disables it before an export" in message for message in client.log_messages)
+    run_async_local(client.publish_data())
+    sensor = client.published[sensor_name]
+    assert sensor["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+    assert sensor["attributes"]["unit_of_measurement"] == "W"
+    assert sensor["attributes"]["enabled"] is True
+    assert sensor["attributes"]["device_limit_w"] == 0
+    assert sensor["attributes"]["locked"] is False
+    run_async_local(client.automatic_config())
+    assert client.base.args["export_limit"] == [sensor_name]
+    assert client.overwrite_flags["export_limit"] is False
+    records = validated_inverters(client.build_discovery())
+    captured = capture_automatic_config(client)
+    assert records[0]["entities"]["export_limit"]["entity_id"] == sensor_name
+    assert_record_agrees(records[0], captured)
+    assert_record_binds_nothing_extra(records[0], captured)
+
+    # Read-only: Predbat will not touch it, so the limit holds
+    client.state["switch.predbat_set_read_only"] = "on"
+    run_async_local(client.publish_data())
+    assert client.published[sensor_name]["state"] == 0
+    client.state["switch.predbat_set_read_only"] = "off"
+    # Locked: likewise
+    client.export_limit_locked.add(sn)
+    run_async_local(client.publish_data())
+    assert client.published[sensor_name]["state"] == 0
+    assert client.published[sensor_name]["attributes"]["locked"] is True
+
+
+def test_growatt_partial_export_limit_scales_nominal_power():
+    """An enabled limit of 25% on a 6000 W inverter is 1500 W."""
+    client, sn = _export_limit_client({"percentage": 25, "exportLimitEnabled": 1})
+    assert run_async_local(client.refresh_export_limit(sn))
+    assert client.export_limit_w(sn) == 1500
+
+
+def test_growatt_disabled_or_unknown_export_limit_publishes_no_limit():
+    """A disabled limit, or one that could not be read, publishes no limit (GROWATT_EXPORT_LIMIT_NONE_W) rather than a stale one, and a failed read is retried sooner."""
+    client, sn = _export_limit_client({"percentage": 0, "exportLimitEnabled": 0})
+    assert run_async_local(client.refresh_export_limit(sn))
+    assert client.export_limit_w(sn) is None
+    assert any("export limit is disabled" in message for message in client.log_messages)
+    run_async_local(client.publish_data())
+    run_async_local(client.automatic_config())
+    sensor = client.published["sensor.predbat_growatt_sph123_export_limit"]
+    assert sensor["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+    assert sensor["attributes"]["enabled"] is False
+    # Disabled even while read-only: still no limit
+    client.state["switch.predbat_set_read_only"] = "on"
+    run_async_local(client.publish_data())
+    assert client.published["sensor.predbat_growatt_sph123_export_limit"]["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+    # Known, so the next read is hours away
+    assert not client._export_limit_due(sn)
+
+    client, sn = _export_limit_client(None)
+    assert not run_async_local(client.refresh_export_limit(sn))
+    assert sn not in client.export_limit_setting
+    run_async_local(client.publish_data())
+    assert client.published["sensor.predbat_growatt_sph123_export_limit"]["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+    assert client.published["sensor.predbat_growatt_sph123_export_limit"]["attributes"]["enabled"] is None
+    # Unknown: retried after GROWATT_TTL_EXPORT_LIMIT_RETRY minutes, not hours
+    client._tier_refreshed["export_limit:{}".format(sn)] = time.time() - 11 * 60
+    assert client._export_limit_due(sn)
+
+
+def test_growatt_failed_export_limit_read_after_a_good_one_is_retried_sooner():
+    """A failed read keeps the known setting, is retried once in the same run, and is due again in minutes, not hours."""
+    client, sn = _export_limit_client({"percentage": 0, "exportLimitEnabled": 1})
+    assert run_async_local(client.refresh_export_limit(sn))
+    assert not client._export_limit_due(sn)
+
+    reads = []
+
+    async def read_dispatch(serial, set_type):
+        """The device is busy (READ_DEVICE_PARAM_FAIL)."""
+        reads.append(set_type)
+        return False, None
+
+    client.read_dispatch = read_dispatch
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.refresh_export_limit(sn))
+    assert len(reads) == GROWATT_READ_ATTEMPTS
+    assert client.export_limit_w(sn) == 0
+    assert any("export limit read failed" in message for message in client.log_messages)
+    client._tier_refreshed["export_limit:{}".format(sn)] = time.time() - 11 * 60
+    assert client._export_limit_due(sn)
+
+    # A good read restores the long TTL
+    client.read_dispatch = AsyncMock(return_value=(True, {"percentage": 0, "exportLimitEnabled": 1}))
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.refresh_export_limit(sn))
+    client._tier_refreshed["export_limit:{}".format(sn)] = time.time() - 11 * 60
+    assert not client._export_limit_due(sn)
+
+
+def test_growatt_reclaimed_control_releases_without_waiting_out_an_old_back_off():
+    """A release that failed, then a successful write when read-only was turned off, does not delay the next release."""
+    client, sn = _ready_client()
+    client.control_claimed.add(sn)
+    client.control_enabled.add(sn)
+    # A table other than the plan's, so turning read-only off writes a new one
+    held = [{"startTime": "10:00", "endTime": "11:00", "percentage": 50}]
+    client.applied_slots[sn] = list(held)
+    calls = _recording_dispatch(client, result=False, enable=1)
+    calls.table = [dict(slot) for slot in held] + [dict(GROWATT_UNUSED_SLOT) for _ in range(15)]
+    assert not run_async_local(client.release_control(sn))
+    assert not client.tier_expired("release:{}".format(sn), 10)
+
+    # Read-only off: Predbat writes its table again
+    client.local_schedule[sn] = _schedule()
+    _recording_dispatch(client, enable=1)
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+
+    # Read-only back on: released at once, not after the old back-off
+    client.last_write_time[sn] = 0
+    calls = _recording_dispatch(client, enable=1)
+    assert run_async_local(client.release_control(sn))
+    assert calls == [(sn, GROWATT_SET_TIME_SLOTS, [dict(GROWATT_UNUSED_SLOT) for _ in range(16)])]
+    assert client.control_claimed == set()
+
+
+def _closed_export_client():
+    """A ready client in control, inside the export window, whose device holds the export limit at 0%, as a live SPH did."""
+    client, sn = _ready_client()
+    client.export_limit_setting[sn] = (True, 0.0)
+    client.local_schedule[sn] = _schedule()
+    client.fixed_now = client.fixed_now.replace(hour=17, minute=30)
+    calls = _recording_dispatch(client)
+    return client, sn, calls
+
+
+def test_growatt_export_disables_a_closed_export_limit_first():
+    """An export claims control, writes the charge table, disables a 0% export limit, then sends the command - and leaves the limit disabled."""
+    client, sn, calls = _closed_export_client()
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls] == [GROWATT_SET_ENABLE_CONTROL, GROWATT_SET_TIME_SLOTS, GROWATT_SET_EXPORT_LIMIT, GROWATT_SET_TIMED_COMMAND]
+    assert calls[2][2] == {"exportLimitEnabled": 0, "percentage": 100}
+    assert calls.export_limit == {"exportLimitEnabled": 0, "percentage": 100}
+    assert client.export_limit_setting[sn] == (False, 100.0)
+    assert any("export limit disabled before exporting (it was enabled at 0%)" in message for message in client.log_messages)
+    # Disabled now: the same plan sends nothing more, and the limit is never set back
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == 4
+
+
+def test_growatt_enabled_export_limit_at_100_is_not_open():
+    """Enabled at 100% still held a live SPH's battery export back, so it is disabled before an export too."""
+    client, sn, calls = _closed_export_client()
+    client.export_limit_setting[sn] = (True, 100.0)
+    calls.export_limit = {"exportLimitEnabled": 1, "percentage": 100}
+    assert run_async_local(client.apply_schedule(sn))
+    assert calls.export_limit == {"exportLimitEnabled": 0, "percentage": 100}
+
+
+def test_growatt_disabled_export_limit_confirms_whatever_percentage_it_reads():
+    """A device that reads a disabled limit back at 0% rather than the 100% written has still disabled it: confirmed once, not retried."""
+    client, sn, calls = _closed_export_client()
+    calls.disabled_percentage = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls].count(GROWATT_SET_EXPORT_LIMIT) == 1
+    assert client.export_limit_setting[sn] == (False, 0.0)
+    assert sn in client.control_enabled
+    assert not any("could not confirm the export limit" in message for message in client.log_messages)
+    run_async_local(client.publish_data())
+    assert client.published["sensor.predbat_growatt_sph123_export_limit"]["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+
+
+def test_growatt_table_without_export_leaves_the_export_limit():
+    """No export never touches the export limit; an unread one is read first and written only if enabled."""
+    client, sn, calls = _closed_export_client()
+    client.local_schedule[sn]["export"]["enable"] = False
+    assert run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert GROWATT_SET_EXPORT_LIMIT not in calls.reads
+    # Nor does an enabled export window outside its time
+    client, sn, calls = _closed_export_client()
+    client.fixed_now = client.fixed_now.replace(hour=12)
+    assert run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert GROWATT_SET_TIMED_COMMAND not in [call[1] for call in calls]
+
+    # Unread and actually disabled: read, found open, left exactly as it is
+    client, sn, calls = _closed_export_client()
+    client.export_limit_setting.pop(sn)
+    calls.export_limit = {"exportLimitEnabled": 0, "percentage": 0}
+    assert run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT in calls.reads
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert calls.export_limit == {"exportLimitEnabled": 0, "percentage": 0}
+    assert client.export_limit_setting[sn] == (False, 0.0)
+
+    # Unread and at 0%: read, then disabled
+    client, sn, calls = _closed_export_client()
+    client.export_limit_setting.pop(sn)
+    assert run_async_local(client.apply_schedule(sn))
+    assert calls.reads[0] == GROWATT_SET_ENABLE_CONTROL
+    assert GROWATT_SET_EXPORT_LIMIT in calls.reads
+    assert calls.export_limit == {"exportLimitEnabled": 0, "percentage": 100}
+
+
+def test_growatt_unreadable_export_limit_is_never_written_blind():
+    """An unread limit whose read fails is not written; the command still goes out and the change is retried later, reading first."""
+    client, sn, calls = _closed_export_client()
+    client.export_limit_setting.pop(sn)
+    calls.export_limit = {"exportLimitEnabled": 0, "percentage": 0}
+    calls.fail_export_limit_read = True
+    assert run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert calls[-1][1] == GROWATT_SET_TIMED_COMMAND
+    assert calls.export_limit == {"exportLimitEnabled": 0, "percentage": 0}
+    assert sn in client.export_limit_read_failed
+    assert not client.tier_expired("export_open:{}".format(sn), GROWATT_EXPORT_OPEN_RETRY)
+    assert any("could not read the export limit before raising it" in message for message in client.log_messages)
+
+    # Once the read works, a disabled limit is left exactly as it is
+    calls.fail_export_limit_read = False
+    client._tier_refreshed.pop("export_open:{}".format(sn))
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_EXPORT_LIMIT not in [call[1] for call in calls]
+    assert client.export_limit_setting[sn] == (False, 0.0)
+
+
+def test_growatt_repeated_unknown_writes_reclaim_enable_control():
+    """A device that dropped enable_control and refuses reads too is sent enable_control again from the second unknown write."""
+    client, sn, calls = _closed_export_client()
+    client.local_schedule[sn]["export"]["enable"] = False
+    client.control_enabled.add(sn)
+    client.control_claimed.add(sn)
+    calls.fail_reads = True
+    # First unknown outcome: enable_control is still trusted
+    assert not run_async_local(client.apply_schedule(sn))
+    assert GROWATT_SET_ENABLE_CONTROL not in [call[1] for call in calls]
+    assert sn in client.control_enabled
+    # Second: no longer trusted
+    client.write_retry_at[sn] = 0
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert sn not in client.control_enabled
+    # So the next attempt claims control - even though the read-back now shows the table applied,
+    # since a device at enable_control 0 holds a table without acting on it
+    written = len(calls)
+    calls.fail_reads = False
+    calls.enable = 0
+    client.write_retry_at[sn] = 0
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls[written:]] == [GROWATT_SET_ENABLE_CONTROL]
+    assert calls.enable == 1
+    assert sn in client.control_enabled
+
+
+def test_growatt_corrupt_saved_state_does_not_break_restore():
+    """Fields of the wrong type are skipped, the rest is restored, and a bad file does not fail every run."""
+    store = FakeStorage()
+    store.data[("growatt", "control")] = {
+        "applied_slots": {"SPH123": [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]},
+        "control_claimed": ["SPH123"],
+        "control_enabled": "SPH123",
+        "write_failures": {"SPH123": "nan"},
+        "write_retry_until": {"SPH123": "soon"},
+        "export_limit_setting": {"SPH123": "open", "OTHER": [True]},
+        "unverified_slots": ["not", "a", "dict"],
+        "tiers": {"release:SPH123": "x"},
+    }
+    client, sn = _ready_client(store=store)
+    client.export_limit_setting.pop(sn)
+    run_async_local(client.restore_state())
+    assert client._state_restored
+    assert client.applied_slots[sn] == [{"startTime": "01:00", "endTime": "03:00", "percentage": 50}]
+    assert client.control_claimed == {sn}
+    assert client.control_enabled == set()
+    assert client.write_failures == {}
+    assert client.write_retry_at == {}
+    assert client.export_limit_setting == {}
+    assert client.unverified_slots == {}
+    assert "release:{}".format(sn) not in client._tier_refreshed
+
+    # Something unforeseen still leaves the component restored rather than failing every run
+    client, sn = _ready_client(store=store)
+    client._restore_state_from = MagicMock(side_effect=RuntimeError("bad"))
+    run_async_local(client.restore_state())
+    assert client._state_restored
+    assert any("could not restore part of the saved control state" in message for message in client.log_messages)
+
+
+def test_growatt_export_limit_waits_for_enable_control():
+    """A device that will not take enable_control 1 is sent neither the export limit, the table nor the command."""
+    client, sn, calls = _closed_export_client()
+    calls.refuse_enable_control = True
+    assert not run_async_local(client.apply_schedule(sn))
+    assert set(call[1] for call in calls) == {GROWATT_SET_ENABLE_CONTROL}
+    assert calls.export_limit == {"exportLimitEnabled": 1, "percentage": 0}
+    assert client.export_command == {}
+
+    # Same with a table the device already holds and a command running: only the limit was pending
+    client, sn, calls = _closed_export_client()
+    assert run_async_local(client.apply_schedule(sn))
+    client.export_limit_setting[sn] = (True, 0.0)
+    # The device dropped enable_control by itself, as a live SPH did, and now refuses it
+    client.control_enabled.discard(sn)
+    calls.enable = 0
+    calls.refuse_enable_control = True
+    written = len(calls)
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert set(call[1] for call in calls[written:]) == {GROWATT_SET_ENABLE_CONTROL}
+
+
+def test_growatt_unchanged_table_opens_an_export_limit_found_closed():
+    """A limit set back to 0% (in the Growatt app, say) is disabled again without rewriting the table or a running command."""
+    client, sn, calls = _closed_export_client()
+    assert run_async_local(client.apply_schedule(sn))
+    written = len(calls)
+    client.export_limit_setting[sn] = (True, 0.0)
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls[written:]] == [GROWATT_SET_EXPORT_LIMIT]
+
+
+def test_growatt_unconfirmed_export_limit_still_sends_the_command_and_backs_off():
+    """A refused export limit change is logged and retried after GROWATT_EXPORT_OPEN_RETRY minutes; the command goes out regardless."""
+    client, sn, calls = _closed_export_client()
+    calls.refuse_export_limit = True
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls].count(GROWATT_SET_EXPORT_LIMIT) == GROWATT_WRITE_ATTEMPTS
+    assert calls[-1][1] == GROWATT_SET_TIMED_COMMAND
+    assert client.export_limit_setting[sn] == (True, 0.0)
+    assert any("could not confirm the export limit was disabled" in message for message in client.log_messages)
+    # Within the back-off nothing is sent for an unchanged plan
+    written = len(calls)
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == written
+    # After it, the change is tried again
+    calls.refuse_export_limit = False
+    client._tier_refreshed["export_open:{}".format(sn)] = time.time() - (GROWATT_EXPORT_OPEN_RETRY + 1) * 60
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    # The refused change also stopped trusting enable_control, so it is claimed again first
+    assert [call[1] for call in calls[written:]] == [GROWATT_SET_ENABLE_CONTROL, GROWATT_SET_EXPORT_LIMIT]
+    assert client.export_limit_setting[sn] == (False, 100.0)
+
+
+def test_growatt_export_limit_that_stays_enabled_is_taken_as_locked():
+    """A limit read back still enabled GROWATT_EXPORT_OPEN_ATTEMPTS times is locked: published as the limit, never retried, until a read finds it changed."""
+    sensor_name = "sensor.predbat_growatt_sph123_export_limit"
+    client, sn, calls = _closed_export_client()
+    # Answers success but keeps the limit, so every read-back is a mismatch
+    calls.refuse_export_limit = True
+    for attempt in range(GROWATT_EXPORT_OPEN_ATTEMPTS):
+        client._tier_refreshed.pop("export_open:{}".format(sn), None)
+        client.last_write_time[sn] = 0
+        run_async_local(client.apply_schedule(sn))
+        assert client.export_open_failures[sn] == attempt + 1
+    assert sn in client.export_limit_locked
+    assert any("looks locked" in message for message in client.log_messages)
+    run_async_local(client.publish_data())
+    assert client.published[sensor_name]["state"] == 0
+    # Locked: not tried again, however long it waits
+    written = [call[1] for call in calls].count(GROWATT_SET_EXPORT_LIMIT)
+    client._tier_refreshed.pop("export_open:{}".format(sn), None)
+    client.last_write_time[sn] = 0
+    run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls].count(GROWATT_SET_EXPORT_LIMIT) == written
+    # The lock survives a restart
+    store = FakeStorage()
+    client._store = store
+    run_async_local(client.save_state())
+    restored = MockGrowatt(store=store)
+    run_async_local(restored.restore_state())
+    assert restored.export_limit_locked == {sn}
+    assert restored.export_open_failures == {sn: GROWATT_EXPORT_OPEN_ATTEMPTS}
+
+    # A read finding the setting changed (in the Growatt app, say) clears the lock, so it is tried again
+    calls.export_limit = {"exportLimitEnabled": 1, "percentage": 50}
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.refresh_export_limit(sn))
+    assert sn not in client.export_limit_locked and sn not in client.export_open_failures
+    calls.refuse_export_limit = False
+    client._tier_refreshed.pop("export_open:{}".format(sn), None)
+    client.last_write_time[sn] = 0
+    run_async_local(client.apply_schedule(sn))
+    assert client.export_limit_setting[sn] == (False, 100.0)
+    run_async_local(client.publish_data())
+    assert client.published[sensor_name]["state"] == GROWATT_EXPORT_LIMIT_NONE_W
+
+
+def test_growatt_unreadable_export_limit_change_is_never_taken_as_locked():
+    """A device whose read-backs fail is only unreachable, not locked: it is retried every GROWATT_EXPORT_OPEN_RETRY minutes."""
+    client, sn, calls = _closed_export_client()
+    calls.fail_export_limit_read = True
+    for _ in range(GROWATT_EXPORT_OPEN_ATTEMPTS + 1):
+        client._tier_refreshed.pop("export_open:{}".format(sn), None)
+        client.last_write_time[sn] = 0
+        run_async_local(client.apply_schedule(sn))
+    assert sn not in client.export_limit_locked
+    assert client.export_open_failures.get(sn, 0) == 0
+
+
+def _exporting_client(store=None):
+    """A ready client in control, inside the 17:00-19:00 export window, with the export limit disabled."""
+    client, sn = _ready_client(store=store)
+    client.local_schedule[sn] = _schedule()
+    client.fixed_now = client.fixed_now.replace(hour=17, minute=30)
+    client.control_enabled.add(sn)
+    client.control_claimed.add(sn)
+    client.applied_slots[sn] = client.build_time_slots(sn, client.local_schedule[sn])
+    calls = _recording_dispatch(client, enable=1)
+    calls.export_limit = {"exportLimitEnabled": 0, "percentage": 100}
+    return client, sn, calls
+
+
+def test_growatt_export_command_lifecycle():
+    """An export window is a timed command: sent once, renewed before it runs out, and stopped when the window ends."""
+    client, sn, calls = _exporting_client()
+    with patch("growatt.time.time", return_value=1_000_000):
+        assert run_async_local(client.apply_schedule(sn))
+    # 1000 W of a 5000 W battery, for GROWATT_EXPORT_COMMAND_MINUTES of the 90 minutes left
+    assert calls == [(sn, GROWATT_SET_TIMED_COMMAND, {"duration": GROWATT_EXPORT_COMMAND_MINUTES, "percentage": 20, "type": "dischargeCommand"})]
+    assert client.export_command[sn] == {"percentage": 20, "until": 1_000_000 + GROWATT_EXPORT_COMMAND_MINUTES * 60}
+    assert any("export command sent: discharge at 20% for 10 minute(s)" in message for message in client.log_messages)
+
+    # Running, with more than GROWATT_EXPORT_COMMAND_RENEW minutes left: nothing is sent
+    client.fixed_now = client.fixed_now.replace(minute=35)
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.time", return_value=1_000_000 + 5 * 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == 1
+    # Four minutes left: renewed for another ten
+    client.fixed_now = client.fixed_now.replace(minute=36)
+    with patch("growatt.time.time", return_value=1_000_000 + 6 * 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == 2
+    assert client.export_command[sn]["until"] == 1_000_000 + 16 * 60
+
+    # A new export power is sent straight away
+    client.local_schedule[sn]["export"]["power"] = 2500
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.time", return_value=1_000_000 + 7 * 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert calls[-1][2]["percentage"] == 50
+
+    # The window ends early (the plan moved its end): the command is stopped
+    client.local_schedule[sn]["export"]["end"] = "17:30:00"
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.time", return_value=1_000_000 + 8 * 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert calls[-1] == (sn, GROWATT_SET_TIMED_COMMAND, GROWATT_STOP_COMMAND)
+    assert client.export_command == {}
+    assert calls.timed["remotePowerControlEnable"] == 0
+    assert any("export command stopped" in message for message in client.log_messages)
+    # Nothing more to stop
+    sent = len(calls)
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.time", return_value=1_000_000 + 9 * 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == sent
+
+
+def test_growatt_export_command_fits_the_window():
+    """A window ending sooner than GROWATT_EXPORT_COMMAND_MINUTES gets a shorter command, not renewed past its end."""
+    client, sn, calls = _exporting_client()
+    client.fixed_now = client.fixed_now.replace(hour=18, minute=57)
+    with patch("growatt.time.time", return_value=1_000_000):
+        assert run_async_local(client.apply_schedule(sn))
+    assert calls[-1][2]["duration"] == 3
+    client.fixed_now = client.fixed_now.replace(minute=58)
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.time", return_value=1_000_000 + 60):
+        assert run_async_local(client.apply_schedule(sn))
+    assert len(calls) == 1
+
+
+def test_growatt_expired_export_command_needs_no_stop():
+    """A command that has run out on its own is forgotten without a stop being sent."""
+    client, sn, calls = _exporting_client()
+    client.export_command[sn] = {"percentage": 20, "until": 1_000_000}
+    client.fixed_now = client.fixed_now.replace(hour=20)
+    with patch("growatt.time.time", return_value=1_000_000 + 1):
+        assert run_async_local(client.apply_schedule(sn))
+    assert calls == []
+    assert client.export_command == {}
+
+
+def test_growatt_unconfirmed_export_command_is_retried():
+    """A command the device does not take is not recorded as running, and is sent again once its back-off has passed."""
+    client, sn, calls = _exporting_client()
+    calls.refuse_timed = True
+    assert not run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls] == [GROWATT_SET_TIMED_COMMAND] * GROWATT_WRITE_ATTEMPTS
+    assert client.export_command == {}
+    # The device answered with no command running: a mismatch, so control is claimed again first
+    assert sn not in client.control_enabled
+    assert any("export command not confirmed" in message and "retrying in 1 minute(s)" in message for message in client.log_messages)
+    # Within the back-off the same command is not sent again
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert len(calls) == GROWATT_WRITE_ATTEMPTS
+    calls.refuse_timed = False
+    client.export_retry_at[sn] = (20, 0)
+    client.last_write_time[sn] = 0
+    assert run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls[GROWATT_WRITE_ATTEMPTS:]] == [GROWATT_SET_ENABLE_CONTROL, GROWATT_SET_TIMED_COMMAND]
+    assert client.export_command[sn]["percentage"] == 20
+    assert client.export_failures == {} and client.export_retry_at == {}
+
+    # A stop that is not confirmed keeps the command known, so it is stopped on a later run
+    client.fixed_now = client.fixed_now.replace(hour=19, minute=30)
+    calls.refuse_timed = True
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert sn in client.export_command
+    assert any("export command stop not confirmed" in message for message in client.log_messages)
+
+
+def test_growatt_failing_export_command_backs_off():
+    """A device refusing the command - or enable_control for it - backs off 1, 2, 4, 8, then GROWATT_WRITE_BACKOFF_MAX minutes; a changed command is sent straight away."""
+    client, sn, calls = _exporting_client()
+    calls.refuse_timed = True
+    waits = []
+    for _ in range(6):
+        if sn in client.export_retry_at:
+            client.export_retry_at[sn] = (client.export_retry_at[sn][0], 0)
+        client.last_write_time[sn] = 0
+        with patch("growatt.time.monotonic", return_value=5000):
+            assert not run_async_local(client.apply_schedule(sn))
+        waits.append(round((client.export_retry_at[sn][1] - 5000) / 60))
+    assert waits == [1, 2, 4, 8, GROWATT_WRITE_BACKOFF_MAX, GROWATT_WRITE_BACKOFF_MAX]
+    # A new export power is not held back by the old command's back-off
+    sent = len(calls)
+    client.local_schedule[sn]["export"]["power"] = 2500
+    client.last_write_time[sn] = 0
+    with patch("growatt.time.monotonic", return_value=5000):
+        assert not run_async_local(client.apply_schedule(sn))
+    assert [call[2]["percentage"] for call in calls[sent:] if call[1] == GROWATT_SET_TIMED_COMMAND][0] == 50
+
+    # A device refusing enable_control for the command backs off too, rather than retrying every run
+    client, sn, calls = _exporting_client()
+    client.control_enabled.discard(sn)
+    calls.enable = 0
+    calls.refuse_enable_control = True
+    assert not run_async_local(client.apply_schedule(sn))
+    assert [call[1] for call in calls] == [GROWATT_SET_ENABLE_CONTROL] * GROWATT_WRITE_ATTEMPTS
+    assert any("could not confirm enable_control 1 for the export command" in message and "retrying in 1 minute(s)" in message for message in client.log_messages)
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.apply_schedule(sn))
+    assert len(calls) == GROWATT_WRITE_ATTEMPTS
+
+
+def test_growatt_export_command_survives_restart():
+    """A running command is restored, so a restart mid-window neither re-sends it nor forgets to stop it."""
+    store = FakeStorage()
+    first, sn, _ = _exporting_client(store=store)
+    assert run_async_local(first.apply_schedule(sn))
+    running = dict(first.export_command[sn])
+
+    second, _ = _ready_client(store=store)
+    run_async_local(second.restore_state())
+    assert second.export_command[sn] == running
+    second.local_schedule[sn] = _schedule()
+    second.fixed_now = first.fixed_now
+    calls = _recording_dispatch(second, enable=1)
+    assert run_async_local(second.apply_schedule(sn))
+    assert calls == []
+    # Read-only after the restart: the restored command is stopped before the table is cleared
+    second.state["switch.predbat_set_read_only"] = "on"
+    second.last_write_time[sn] = 0
+    assert run_async_local(second.release_control(sn))
+    assert [call[1] for call in calls] == [GROWATT_SET_TIMED_COMMAND, GROWATT_SET_TIME_SLOTS]
+    assert second.export_command == {}
+
+
+def test_growatt_release_waits_for_the_export_command_stop():
+    """A release whose stop is not confirmed leaves the table and control in place, and backs off like a refused release."""
+    client, sn, calls = _exporting_client()
+    assert run_async_local(client.apply_schedule(sn))
+    calls.refuse_timed = True
+    client.last_write_time[sn] = 0
+    assert not run_async_local(client.release_control(sn))
+    assert GROWATT_SET_TIME_SLOTS not in [call[1] for call in calls]
+    assert client.control_claimed == {sn}
+    assert sn in client.export_command
+    assert not client.tier_expired("release:{}".format(sn), 10)
+    assert any("could not confirm its export command was stopped" in message for message in client.log_messages)
+
+
+def test_growatt_timed_command_helpers():
+    """The command payload, its read-back parser and the local window clock."""
+    assert export_command_payload(10, 100) == {"duration": 10, "percentage": 100, "type": "dischargeCommand"}
+    assert export_command_payload(3, 0)["percentage"] == 1
+    assert export_command_payload(3, 150)["percentage"] == 100
+    live_running = {"duration": 10, "percentage": -100, "acChargingEnabled": 0, "remotePowerControlEnable": 1}
+    live_stopped = {"duration": 0, "percentage": -100, "acChargingEnabled": 0, "remotePowerControlEnable": 0}
+    assert parse_timed_command(live_running) == (True, 10, -100)
+    assert parse_timed_command(live_stopped) == (False, 0, -100)
+    assert parse_timed_command(json.dumps(live_running)) == (True, 10, -100)
+    assert parse_timed_command({"value": live_running}) == (True, 10, -100)
+    for unknown in (None, "", "not json", 5, {"duration": 10}, {"remotePowerControlEnable": "x", "duration": 1, "percentage": 1}):
+        assert parse_timed_command(unknown) is None, unknown
+
+    london = pytz.timezone("Europe/London")
+    at = lambda hour, minute, second=0: london.localize(datetime(2026, 1, 15, hour, minute, second))
+    assert local_window_minutes_left("17:00:00", "19:00:00", at(17, 30)) == 90
+    assert local_window_minutes_left("17:00:00", "19:00:00", at(16, 59)) == 0
+    assert local_window_minutes_left("17:00:00", "19:00:00", at(19, 0)) == 0
+    assert local_window_minutes_left("17:00:00", "19:00:00", at(18, 59, 45)) == 1
+    # Over midnight, either side of it
+    assert local_window_minutes_left("23:30:00", "01:00:00", at(23, 45)) == 75
+    assert local_window_minutes_left("23:30:00", "01:00:00", at(0, 30)) == 30
+    assert local_window_minutes_left("23:30:00", "01:00:00", at(12, 0)) == 0
+    assert local_window_minutes_left("00:00:00", "00:00:00", at(12, 0)) == 0
+    assert local_window_minutes_left("bad", "01:00:00", at(0, 30)) == 0
+
+
+def test_growatt_read_only_never_touches_the_export_limit():
+    """While read-only, an exporting plan neither raises the export limit nor writes a table."""
+    client, sn, calls = _closed_export_client()
+    client.state["switch.predbat_set_read_only"] = "on"
+    assert not run_async_local(client.apply_schedule(sn))
+    assert calls == []
+
+
+def test_growatt_soc_cutoffs_are_published():
+    """The inverter's discharge and backup cut-off SoCs from getDeviceInfo are published as % sensors."""
+    client, sn = _ready_client()
+    client.device_detail[sn].update({"dischargeCutOffSOC": 100, "backupCutOffSOC": 0})
+    run_async_local(client.publish_data())
+    cutoff = client.published["sensor.predbat_growatt_sph123_discharge_cutoff_soc"]
+    assert cutoff["state"] == 100.0
+    assert cutoff["attributes"]["unit_of_measurement"] == "%"
+    assert client.published["sensor.predbat_growatt_sph123_backup_cutoff_soc"]["state"] == 0.0
+    # Not reported: not published
+    client, sn = _ready_client()
+    client.device_detail[sn].pop("dischargeCutOffSOC")
+    run_async_local(client.publish_data())
+    assert "sensor.predbat_growatt_sph123_discharge_cutoff_soc" not in client.published
+    assert "sensor.predbat_growatt_sph123_backup_cutoff_soc" not in client.published
+
+
 def run_growatt_tests(my_predbat):
     """Run the Growatt component tests in Predbat's custom test harness."""
     failed = False
@@ -1202,6 +2255,7 @@ def run_growatt_tests(my_predbat):
         ("reads_retry_busy", test_growatt_reads_retry_while_the_device_is_busy),
         ("dispatch_not_resent", test_growatt_dispatch_is_not_resent_after_a_transport_failure),
         ("state_survives_restart", test_growatt_control_state_survives_restart),
+        ("all_state_survives_restart", test_growatt_all_control_state_survives_restart),
         ("restore_without_storage", test_growatt_restore_without_storage_is_a_no_op),
         ("parse_dispatch_slots", test_growatt_parse_dispatch_slots_shapes),
         ("readback_live_empty_table", test_growatt_readback_live_empty_table),
@@ -1211,6 +2265,41 @@ def run_growatt_tests(my_predbat):
         ("release_control", test_growatt_release_control),
         ("run_read_only_release", test_growatt_run_releases_control_when_read_only),
         ("monitoring_only_release", test_growatt_monitoring_only_releases_claimed_control),
+        ("write_backoff", test_growatt_write_backoff_doubles_and_caps),
+        ("unreadable_write_reads_first", test_growatt_unreadable_write_reads_first_then_confirms),
+        ("unreadable_write_rewrites", test_growatt_unreadable_write_rewrites_when_the_device_lacks_it),
+        ("changed_plan_skips_backoff", test_growatt_changed_plan_skips_the_backoff),
+        ("rate_limit_wait", test_growatt_rate_limit_wait_parsing),
+        ("rate_limit_retry", test_growatt_rate_limited_request_is_retried_once_with_a_new_request_id),
+        ("control_event_component_loop", test_growatt_control_event_runs_on_the_component_loop),
+        ("export_limit_parsing", test_growatt_export_limit_parsing),
+        ("zero_export_limit_planned_once_it_holds", test_growatt_zero_export_limit_is_planned_only_once_it_holds),
+        ("partial_export_limit", test_growatt_partial_export_limit_scales_nominal_power),
+        ("export_limit_disabled_sensor", test_growatt_disabled_or_unknown_export_limit_publishes_no_limit),
+        ("export_disables_closed_limit", test_growatt_export_disables_a_closed_export_limit_first),
+        ("export_limit_100_not_open", test_growatt_enabled_export_limit_at_100_is_not_open),
+        ("no_export_leaves_limit", test_growatt_table_without_export_leaves_the_export_limit),
+        ("export_limit_after_enable", test_growatt_export_limit_waits_for_enable_control),
+        ("export_limit_no_blind_write", test_growatt_unreadable_export_limit_is_never_written_blind),
+        ("unknown_writes_reclaim_control", test_growatt_repeated_unknown_writes_reclaim_enable_control),
+        ("corrupt_saved_state", test_growatt_corrupt_saved_state_does_not_break_restore),
+        ("unchanged_table_opens_limit", test_growatt_unchanged_table_opens_an_export_limit_found_closed),
+        ("export_open_backoff", test_growatt_unconfirmed_export_limit_still_sends_the_command_and_backs_off),
+        ("read_only_export_limit", test_growatt_read_only_never_touches_the_export_limit),
+        ("disabled_export_limit_any_percentage", test_growatt_disabled_export_limit_confirms_whatever_percentage_it_reads),
+        ("failing_export_command_backs_off", test_growatt_failing_export_command_backs_off),
+        ("export_limit_locked", test_growatt_export_limit_that_stays_enabled_is_taken_as_locked),
+        ("export_limit_unreadable_not_locked", test_growatt_unreadable_export_limit_change_is_never_taken_as_locked),
+        ("export_command_lifecycle", test_growatt_export_command_lifecycle),
+        ("export_command_fits_window", test_growatt_export_command_fits_the_window),
+        ("export_command_expired", test_growatt_expired_export_command_needs_no_stop),
+        ("export_command_retried", test_growatt_unconfirmed_export_command_is_retried),
+        ("export_command_restart", test_growatt_export_command_survives_restart),
+        ("release_waits_for_stop", test_growatt_release_waits_for_the_export_command_stop),
+        ("timed_command_helpers", test_growatt_timed_command_helpers),
+        ("soc_cutoff_sensors", test_growatt_soc_cutoffs_are_published),
+        ("export_limit_failed_reread", test_growatt_failed_export_limit_read_after_a_good_one_is_retried_sooner),
+        ("reclaim_resets_release_backoff", test_growatt_reclaimed_control_releases_without_waiting_out_an_old_back_off),
         ("zero_capacity_soc_max", test_growatt_zero_capacity_leaves_soc_max_unset),
         ("cli_merge_args", test_growatt_cli_merge_args),
         ("cli_single_cycle", test_growatt_cli_single_cycle),
